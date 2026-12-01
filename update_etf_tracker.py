@@ -171,7 +171,7 @@ def _to_tx_symbol(code: str, exchange: str = "") -> str:
     return f"sz{c}"
 
 
-def _fetch_daily_bars(session, symbol, cutoff, adjustment=""):
+def _fetch_daily_bars(session, symbol, cutoff, adjustment="", include_volume=False):
     field = "qfqday" if adjustment else "day"
     url = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
     try:
@@ -187,9 +187,10 @@ def _fetch_daily_bars(session, symbol, cutoff, adjustment=""):
             raise ValueError(f"行情缺少 {field} 数据")
     except (requests.RequestException, ValueError) as exc:
         print(f"[行情] {symbol} {field}: {exc}", flush=True)
-        return {}
+        return ({}, {}) if include_volume else {}
 
     result = {}
+    volumes = {}
     conflicts = set()
     for row in rows:
         if not isinstance(row, list) or len(row) < 3:
@@ -203,27 +204,39 @@ def _fetch_daily_bars(session, symbol, cutoff, adjustment=""):
             if day in result and result[day] != close:
                 conflicts.add(day)
             result[day] = close
+            if include_volume and len(row) > 5:
+                try:
+                    volume = float(row[5])
+                    if math.isfinite(volume) and volume >= 0:
+                        volumes[day] = volume
+                except (TypeError, ValueError):
+                    pass
     if conflicts:
         print(f"[行情] {symbol} {field} 收盘价重复且不一致：{', '.join(sorted(conflicts))}", flush=True)
-    return {day: close for day, close in result.items() if day not in conflicts}
+    clean = {day: close for day, close in result.items() if day not in conflicts}
+    if include_volume:
+        return clean, {day: value for day, value in volumes.items() if day not in conflicts}
+    return clean
 
 
-def fetch_etf_daily_closes(codes, existing, session, cutoff):
-    """读取不复权收盘价。核心ETF的前复权价仅用于识别拆分。"""
+def fetch_etf_daily_closes(codes, existing, existing_volumes, session, cutoff):
+    """读取不复权收盘价和成交量（腾讯接口成交量单位为手）；核心ETF另取前复权价识别拆分。"""
     closes = {code: dict(series) for code, series in existing.items()}
+    volumes = {code: dict(series) for code, series in (existing_volumes or {}).items()}
     unavailable = []
     core_codes = {item["code"] for item in ETFS_META}
     for code in sorted(codes):
         symbol = _to_tx_symbol(code)
         series = closes.setdefault(code, {})
-        recent = _fetch_daily_bars(session, symbol, cutoff)
+        recent, recent_volumes = _fetch_daily_bars(session, symbol, cutoff, include_volume=True)
         if not recent:
             unavailable.append(code)
         series.update(recent)
+        volumes.setdefault(code, {}).update(recent_volumes)
         if code in core_codes:
             adjusted = _fetch_daily_bars(session, symbol, cutoff, adjustment="qfq")
             series.update({f"{day}__qfq": close for day, close in adjusted.items()})
-    return closes, unavailable
+    return closes, unavailable, volumes
 
 
 def _bisect_asof_backward(sorted_dates: list, sorted_vals: list, target_date: str):
@@ -479,7 +492,13 @@ def sync_data(force_full: bool = False) -> dict:
             raise RuntimeError("没有可用的交易所日历、指数日线或ETF缓存")
 
         broad_cache = sync_broad_market(force_full=force_full, trading_dates=trading_dates)
-        closes, unavailable_etfs = fetch_etf_daily_closes(ALL_CODES, cache.get("etf_navs", {}), session, today)
+        closes, unavailable_etfs, volume_by_code = fetch_etf_daily_closes(
+            ALL_CODES,
+            cache.get("etf_navs", {}),
+            cache.get("etf_volume_by_code", {}),
+            session,
+            today,
+        )
 
     target_codes = {item["code"] for item in ETFS_META}
     historical = [day for day in trading_dates if day < BROAD_START_DATE]
@@ -537,6 +556,37 @@ def sync_data(force_full: bool = False) -> dict:
 
     broad_payload = build_broad_payload(broad_cache, closes, trading_dates)
 
+    # 成交量按35只ETF白名单及七大系列汇总。腾讯日K成交量单位为手，前端统一显示万手。
+    broad_dates = broad_payload.get("dates", [])
+    total_volume_series = []
+    total_volume_counts = []
+    for group in broad_payload.get("groups", []):
+        group_codes = group.get("expected_codes") or group.get("codes") or []
+        group_volume_series = []
+        group_volume_counts = []
+        for day in broad_dates:
+            daily_values = [
+                volume_by_code.get(str(code).zfill(6), {}).get(day)
+                for code in group_codes
+            ]
+            valid_values = [float(value) for value in daily_values if value is not None and math.isfinite(float(value))]
+            group_volume_series.append(round(sum(valid_values) / 10000.0, 2) if valid_values else None)
+            group_volume_counts.append(len(valid_values))
+        group["volume_series"] = group_volume_series
+        group["volume_counts"] = group_volume_counts
+
+    for day in broad_dates:
+        daily_values = [
+            volume_by_code.get(str(code).zfill(6), {}).get(day)
+            for code in ALL_CODES
+        ]
+        valid_values = [float(value) for value in daily_values if value is not None and math.isfinite(float(value))]
+        total_volume_series.append(round(sum(valid_values) / 10000.0, 2) if valid_values else None)
+        total_volume_counts.append(len(valid_values))
+    broad_payload["total_volume_series"] = total_volume_series
+    broad_payload["total_volume_counts"] = total_volume_counts
+    broad_payload["volume_unit"] = "万手"
+
     new_cache = {
         "updated_at": datetime.now(MARKET_TZ).strftime("%Y-%m-%d %H:%M:%S"),
         "start_date": core_dates[0] if core_dates else START_DATE,
@@ -554,6 +604,7 @@ def sync_data(force_full: bool = False) -> dict:
         "etf_by_date": {d: etf_by_date[d] for d in valid_dates},
         "etf_adj_by_date": etf_adj_by_date,
         "etf_navs": closes,  # 兼容旧缓存键名，内容为收盘价。
+        "etf_volume_by_code": volume_by_code,  # 腾讯日K成交量，单位：手。
         "audit_anomalies": core_anomalies[-30:],
         "broad_market": broad_payload,
     }
