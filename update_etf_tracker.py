@@ -561,7 +561,13 @@ def sync_data(force_full: bool = False) -> dict:
     total_volume_series = []
     total_volume_counts = []
     for group in broad_payload.get("groups", []):
-        group_codes = group.get("expected_codes") or group.get("codes") or []
+        # build_broad_payload 当前将成分ETF代码放在 details[].code 中，
+        # 不能只读取 expected_codes/codes，否则每个单系列的成交量都会为空。
+        group_codes = (
+            group.get("expected_codes")
+            or group.get("codes")
+            or [item.get("code") for item in group.get("details", []) if item.get("code")]
+        )
         group_volume_series = []
         group_volume_counts = []
         for day in broad_dates:
@@ -638,6 +644,48 @@ def build_frontend_payload(cache: dict) -> dict:
             vals.append(round(adjusted, 4) if raw is not None and adjusted is not None else None)
         etf_series[code] = vals
 
+    broad_market = cache.get("broad_market", {}) or {}
+    broad_dates = broad_market.get("dates", []) or []
+    volume_by_code = cache.get("etf_volume_by_code", {}) or {}
+
+    # 在前端数据打包阶段再次生成系列成交量，避免旧缓存或旧版聚合字段
+    # 导致单系列图拿到空数组。成分代码优先取 details[].code。
+    for group in broad_market.get("groups", []):
+        group_codes = (
+            group.get("expected_codes")
+            or group.get("codes")
+            or [item.get("code") for item in group.get("details", []) if item.get("code")]
+        )
+        group_volume = []
+        for day in broad_dates:
+            values = [
+                volume_by_code.get(str(code).zfill(6), {}).get(day)
+                for code in group_codes
+            ]
+            valid = [float(value) for value in values
+                     if value is not None and math.isfinite(float(value))]
+            group_volume.append(round(sum(valid) / 10000.0, 2) if valid else None)
+        group["volume_series"] = group_volume
+        group["volume_counts"] = [
+            sum(
+                volume_by_code.get(str(code).zfill(6), {}).get(day) is not None
+                for code in group_codes
+            )
+            for day in broad_dates
+        ]
+
+    total_volume = []
+    for day in broad_dates:
+        values = [
+            volume_by_code.get(str(code).zfill(6), {}).get(day)
+            for code in ALL_CODES
+        ]
+        valid = [float(value) for value in values
+                 if value is not None and math.isfinite(float(value))]
+        total_volume.append(round(sum(valid) / 10000.0, 2) if valid else None)
+    broad_market["total_volume_series"] = total_volume
+    broad_market["volume_unit"] = "万手"
+
     return {
         "updated_at": cache["updated_at"],
         "start_date": cache["start_date"],
@@ -650,7 +698,7 @@ def build_frontend_payload(cache: dict) -> dict:
         "etfs_meta": ETFS_META,
         "indices_series": indices_series,
         "etf_series": etf_series,
-        "broad_market": cache.get("broad_market", {}),
+        "broad_market": broad_market,
     }
 
 
